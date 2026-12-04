@@ -1,0 +1,9 @@
+check50:
+  checks: __init__.py
+  files: &files
+    - !exclude "*"
+    - !require index.html
+    - !require style.css
+
+submit50:
+  files: *files
