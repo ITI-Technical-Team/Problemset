@@ -1,301 +1,95 @@
+TASK = 'dom-magic'
+FILENAME = 'index.html'
 import check50
 import re
+import json
 import subprocess
 from bs4 import BeautifulSoup
 
-
-def _read(path):
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
-
-
-def _check_tag_closed(filename, tag):
-    raw_html = _read(filename)
-    clean_html = re.sub(r"<!--.*?-->", "", raw_html, flags=re.DOTALL)
-    open_count = len(re.findall(rf"<{tag}\b", clean_html, re.IGNORECASE))
-    close_count = len(re.findall(rf"</{tag}\s*>", clean_html, re.IGNORECASE))
-    if open_count > close_count:
-        raise check50.Failure(
-            f"Unclosed <{tag}> tag in {filename}",
-            help=f"Make sure you close every <{tag}> tag with a matching </{tag}> tag"
-        )
-
-
-def _strip_js_comments(code):
-    code = re.sub(r'//[^\n]*', '', code)
-    code = re.sub(r'/\*.*?\*/', '', code, flags=re.DOTALL)
-    return code
-
-
-def _strip_css_comments(code):
-    return re.sub(r'/\*.*?\*/', '', code, flags=re.DOTALL)
-
-
-def _run_node(js_code):
-    """Run js_code in node, return (returncode, stdout, stderr)."""
-    try:
-        res = subprocess.run(["node", "-e", js_code], capture_output=True, text=True)
-        return res.returncode, res.stdout.strip(), res.stderr.strip()
-    except FileNotFoundError:
-        return 0, "PASS", ""  # node not available — skip
-
-
-# ─── existence & structure ────────────────────────────────────────────────────
-
 @check50.check()
 def exists():
-    """index.html exists"""
-    check50.exists("index.html")
+    """Required submission exists"""
+    check50.exists(FILENAME)
 
+def source():
+    text = open(FILENAME, encoding='utf-8').read()
+    if FILENAME.endswith('.html'):
+        soup = BeautifulSoup(text, 'html.parser')
+        titles = {'cafe-order':'Cafe Order Desk','access-gate':'Access Code Gate','dom-magic':'Student Grade Calculator','workshop-waitlist':'Workshop Waitlist','grade-toolkit':'Grade Toolkit','course-shelf':'Course Shelf'}
+        for tag in ('title', 'h1'):
+            el = soup.find(tag)
+            if not el or el.get_text().strip().lower() != titles[TASK].lower():
+                raise check50.Failure('Incorrect or missing ' + tag)
+        scripts = soup.find_all('script')
+        if not scripts: raise check50.Failure('Missing script')
+        if TASK != 'access-gate':
+            css = re.sub(r'/\*.*?\*/', '', ' '.join(s.get_text() for s in soup.find_all('style')), flags=re.S).lower()
+            rules = dict((s.strip(), b) for s,b in re.findall(r'([^{}]+)\{([^{}]*)\}', css))
+            body = ' '.join(v for k,v in rules.items() if re.search(r'\bbody\b', k))
+            heading = ' '.join(v for k,v in rules.items() if re.search(r'\bh1\b', k))
+            if not re.search(r'font-family\s*:',body) or not re.search(r'background(?:-color)?\s*:',body) or not re.search(r'(?<![\w-])color\s*:',heading) or not re.search(r'text-align\s*:\s*center',heading+';'+body):
+                raise check50.Failure('Body and heading styling is incomplete')
+        return '\n'.join(s.get_text() for s in scripts)
+    return text
 
-@check50.check(exists)
-def has_script():
-    """index.html contains title, heading, and a <script> block"""
-    _check_tag_closed("index.html", "html")
-    _check_tag_closed("index.html", "head")
-    _check_tag_closed("index.html", "body")
-    _check_tag_closed("index.html", "title")
-    _check_tag_closed("index.html", "h1")
-    _check_tag_closed("index.html", "script")
-    
-    html = _read("index.html")
-    soup = BeautifulSoup(html, "html.parser")
-    
-    # Title verification
-    title = soup.find("title")
-    if not title or title.get_text().strip().lower() != "student grade calculator":
-        raise check50.Failure(
-            "Expected page title to be 'Student Grade Calculator'",
-            help="Set your <title> tag text to exactly: 'Student Grade Calculator'"
-        )
-        
-    # Heading verification
-    h1 = soup.find("h1")
-    if not h1 or h1.get_text().strip().lower() != "student grade calculator":
-        raise check50.Failure(
-            "Expected heading to be 'Student Grade Calculator'",
-            help="Add a heading tag: <h1>Student Grade Calculator</h1>"
-        )
+def clean(js):
+    # Preserve quoted strings while removing comments.
+    pattern = r'''("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|//[^\n]*|/\*[\s\S]*?\*/'''
+    return re.sub(pattern, lambda m: m.group(1) or ' ', js)
 
-    if not soup.find("script"):
-        raise check50.Failure(
-            "Missing <script> tag",
-            help="Add a `<script>` element containing your JavaScript code inside index.html"
-        )
+def execute(js, inputs=(), extra=''):
+    harness = '''const vm=require('vm'); let logs=[], alerts=[], prompts=[]; let values=INPUTS; let ctx={console:{log:(...x)=>logs.push(x.length===1?x[0]:x.join(' '))},prompt:(s)=>{prompts.push(s);return values.shift()},alert:(x)=>alerts.push(String(x)),document:{getElementById:()=>({style:{},textContent:'',innerText:''})}}; vm.createContext(ctx); try {vm.runInContext(CODE,ctx,{timeout:1000}); let result=EXTRA; process.stdout.write(JSON.stringify({logs,alerts,prompts,result}));} catch(e) {process.stderr.write(String(e)); process.exit(1)}'''.replace('INPUTS',json.dumps(list(inputs))).replace('CODE',json.dumps(js)).replace('EXTRA',json.dumps(extra))
+    # Evaluate extra inside the same lexical environment.
+    harness=harness.replace('let result='+json.dumps(extra), 'let result=vm.runInContext('+json.dumps(extra or 'null')+',ctx,{timeout:1000})')
+    try: p=subprocess.run(['node','-e',harness],capture_output=True,text=True,timeout=4)
+    except (OSError, subprocess.TimeoutExpired) as e: raise check50.Failure('Unable to execute JavaScript: '+str(e))
+    if p.returncode: raise check50.Failure('JavaScript execution failed: '+p.stderr[:300])
+    return json.loads(p.stdout)
 
-
-# ─── JS checks — functional execution ────────────────────────────────────────
-
-@check50.check(has_script)
-def collects_inputs():
-    """JavaScript prompts for student name and 3 subject grades"""
-    html = _read("index.html")
-    soup = BeautifulSoup(html, "html.parser")
-    js_clean = _strip_js_comments(soup.find("script").string or "")
-
-    prompts = re.findall(r'prompt\s*\(', js_clean)
-    if len(prompts) < 4:
-        raise check50.Failure(
-            f"Found {len(prompts)} prompt(s) in active code, expected at least 4",
-            help="Prompt the user for: Name, Grade 1, Grade 2, and Grade 3"
-        )
-
-
-@check50.check(has_script)
-def calculates_and_outputs_correctly():
-    """JavaScript computes correct total, toFixed(2) average, and Pass/Fail result"""
-    html = _read("index.html")
-    soup = BeautifulSoup(html, "html.parser")
-    js_code = soup.find("script").string or ""
-
-    # ── Test Case 1: passing student ──────────────────────────────────────────
-    # Name="Alice", grades=60,70,80 → total=210, average=70.00, result="Pass"
-    mock_passing = r"""
-let _prompts = ["Alice", "60", "70", "80"];
-let _pi = 0;
-let _alerted = null;
-global.prompt = () => _prompts[_pi++] || "0";
-global.alert  = (msg) => { _alerted = String(msg); };
-global.document = { getElementById: () => ({ innerText: "", textContent: "" }) };
-"""
-    harness_passing = r"""
-if (_alerted === null) {
-    console.log("FAIL_NO_ALERT");
-    process.exit(1);
-}
-const alerted = _alerted;
-const out = alerted.toLowerCase();
-if (!out.includes("alice")) {
-    console.log("FAIL_NAME:" + alerted);
-    process.exit(1);
-}
-if (!out.includes("210")) {
-    console.log("FAIL_TOTAL:" + alerted);
-    process.exit(1);
-}
-if (!/\b70\.00\b/.test(alerted)) {
-    console.log("FAIL_AVERAGE:" + alerted);
-    process.exit(1);
-}
-if (!alerted.includes("Pass")) {
-    console.log("FAIL_RESULT_PASS:" + alerted);
-    process.exit(1);
-}
-console.log("PASS1");
-"""
-    rc, out, err = _run_node(mock_passing + js_code + harness_passing)
-    if rc != 0 or out != "PASS1":
-        _raise_dom_failure(out or err, test_case="passing student (Alice, 60, 70, 80)")
-
-    # ── Test Case 2: boundary pass student ───────────────────────────────────
-    # Name="Bob", grades=50,50,50 → total=150, average=50.00, result="Pass" (boundary at exactly 50)
-    mock_failing = r"""
-let _prompts = ["Bob", "50", "50", "50"];
-let _pi = 0;
-let _alerted = null;
-global.prompt = () => _prompts[_pi++] || "0";
-global.alert  = (msg) => { _alerted = String(msg); };
-global.document = { getElementById: () => ({ innerText: "", textContent: "" }) };
-"""
-    harness_failing = r"""
-if (_alerted === null) {
-    console.log("FAIL_NO_ALERT");
-    process.exit(1);
-}
-const alerted = _alerted;
-const out2 = alerted.toLowerCase();
-if (!out2.includes("150")) {
-    console.log("FAIL_TOTAL:" + alerted);
-    process.exit(1);
-}
-if (!/\b50\.00\b/.test(alerted)) {
-    console.log("FAIL_AVERAGE:" + alerted);
-    process.exit(1);
-}
-if (!alerted.includes("Pass")) {
-    console.log("FAIL_RESULT_PASS:" + alerted);
-    process.exit(1);
-}
-console.log("PASS2");
-"""
-    rc, out, err = _run_node(mock_failing + js_code + harness_failing)
-    if rc != 0 or out != "PASS2":
-        _raise_dom_failure(out or err, test_case="boundary pass student (Bob, 50, 50, 50) — average exactly 50 must be 'Pass'")
-
-    # ── Test Case 3: failing student ──────────────────────────────────────────
-    # Name="Charlie", grades=40,45,35 → total=120, average=40.00, result="Fail"
-    mock_failing_charles = r"""
-let _prompts = ["Charlie", "40", "45", "35"];
-let _pi = 0;
-let _alerted = null;
-global.prompt = () => _prompts[_pi++] || "0";
-global.alert  = (msg) => { _alerted = String(msg); };
-global.document = { getElementById: () => ({ innerText: "", textContent: "" }) };
-"""
-    harness_failing_charles = r"""
-if (_alerted === null) {
-    console.log("FAIL_NO_ALERT");
-    process.exit(1);
-}
-const alerted = _alerted;
-const out3 = alerted.toLowerCase();
-if (!out3.includes("120")) {
-    console.log("FAIL_TOTAL:" + alerted);
-    process.exit(1);
-}
-if (!/\b40\.00\b/.test(alerted)) {
-    console.log("FAIL_AVERAGE:" + alerted);
-    process.exit(1);
-}
-if (!alerted.includes("Fail")) {
-    console.log("FAIL_RESULT_FAIL:" + alerted);
-    process.exit(1);
-}
-console.log("PASS3");
-"""
-    rc, out, err = _run_node(mock_failing_charles + js_code + harness_failing_charles)
-    if rc != 0 or out != "PASS3":
-        _raise_dom_failure(out or err, test_case="failing student (Charlie, 40, 45, 35) — average < 50 must be 'Fail'")
-
-
-def _raise_dom_failure(out, test_case):
-    if out.startswith("FAIL_NO_ALERT"):
-        raise check50.Failure(
-            "JavaScript did not call alert() to output the student card",
-            help="Use alert() at the end of your script to display all student details"
-        )
-    elif out.startswith("FAIL_NAME"):
-        got = out.split(":", 1)[1]
-        raise check50.Failure(
-            "Student name is not shown in the alert output",
-            help=f"Include the student's name in your alert message. Got: {got!r}"
-        )
-    elif out.startswith("FAIL_TOTAL"):
-        got = out.split(":", 1)[1]
-        raise check50.Failure(
-            f"Incorrect total in the alert output ({test_case})",
-            help=f"Make sure to add all 3 grades and include the total in the alert. Got: {got!r}"
-        )
-    elif out.startswith("FAIL_AVERAGE"):
-        got = out.split(":", 1)[1]
-        raise check50.Failure(
-            f"Average is missing or not formatted to 2 decimal places ({test_case})",
-            help=f"Divide the total by 3 and format it with .toFixed(2). Got: {got!r}"
-        )
-    elif out.startswith("FAIL_RESULT_PASS"):
-        got = out.split(":", 1)[1]
-        raise check50.Failure(
-            f"Expected result 'Pass' for average >= 50, but it was not shown ({test_case})",
-            help=f"Check your pass/fail threshold — use average >= 50. Got: {got!r}"
-        )
-    elif out.startswith("FAIL_RESULT_FAIL"):
-        got = out.split(":", 1)[1]
-        raise check50.Failure(
-            f"Expected result 'Fail' for average < 50, but it was not shown ({test_case})",
-            help=f"Check your pass/fail threshold — use average >= 50, else Fail. Got: {got!r}"
-        )
-    else:
-        raise check50.Failure("JavaScript execution error", help=out)
-
-
-# ─── CSS checks ───────────────────────────────────────────────────────────────
+def require(ok, message):
+    if not ok: raise check50.Failure(message)
 
 @check50.check(exists)
-def checks_css_styling():
-    """CSS centers content, sets custom font-family, background, and heading color"""
-    html = _read("index.html")
-    soup = BeautifulSoup(html, "html.parser")
-    style_tag = soup.find("style")
-    if not style_tag:
-        raise check50.Failure(
-            "Missing <style> tag",
-            help="Add a `<style>` block inside your `<head>` to define CSS styling"
-        )
-
-    css = _strip_css_comments(style_tag.string or "").lower()
-
-    if not soup.find("h1"):
-        raise check50.Failure(
-            "Missing <h1> heading element",
-            help="Add an <h1> heading to your page"
-        )
-    if "text-align" not in css or "center" not in css:
-        raise check50.Failure(
-            "Page content is not centered",
-            help="Add 'text-align: center;' to your CSS"
-        )
-    if "color" not in css:
-        raise check50.Failure(
-            "Page heading is missing a custom color",
-            help="Add color: darkred; (or any color) to your h1 or body CSS rule"
-        )
-    if "font-family" not in css:
-        raise check50.Failure(
-            "Missing font-family CSS property",
-            help="Specify a custom font-family on body or page elements (e.g., font-family: Arial;)"
-        )
-    if "background" not in css and "background-color" not in css:
-        raise check50.Failure(
-            "Missing background-color CSS property",
-            help="Set a custom background color on the page body in your CSS rule"
-        )
+def implementation():
+    """Active JavaScript uses the required constructs and produces correct results"""
+    js=source(); code=clean(js)
+    patterns={
+      'nile-ticket':[r'\bNumber\s*\(|\+\s*adultPrice'], 'handle-cleaner':[r'\.trim\s*\(',r'\.startsWith\s*\(',r'\.includes\s*\(',r'\.toLowerCase\s*\(',r'\.slice\s*\(',r'\.indexOf\s*\('],
+      'lab-door':[r'\bif\s*\(',r'\belse\b',r'\?',r'&&'], 'office-queue':[r'\.'+x+r'\s*\(' for x in ['push','unshift','includes','pop','shift','join','slice','splice']],
+      'quiz-review':[r'\bfor\s*\([^;]*;[^;]*;',r'\bbreak\b',r'\bcontinue\b'], 'pricing-helpers':[r'\bfunction\s+'+x+r'\s*\(' for x in ['addTax','withCoupon']],
+      'cafe-order':[r'\bswitch\s*\(',r'\bNumber\s*\(|\+\s*\(?\s*prompt\s*\(',r'\.trim\s*\(',r'\.toLowerCase\s*\('], 'access-gate':[r'\bif\s*\(',r'\belse\s+if\b',r'\belse\b',r'\.trim\s*\(',r'\.toUpperCase\s*\(',r'\.toLowerCase\s*\(',r'\.startsWith\s*\('],
+      'dom-magic':[r'\bNumber\s*\(|\+\s*\(?\s*prompt\s*\(',r'\.toFixed\s*\(\s*2\s*\)'], 'workshop-waitlist':[r'\.'+x+r'\s*\(' for x in ['pop','unshift','includes','join','slice']]+[r'\bfor\s*\([^;]*;[^;]*;',r'\bbreak\b'],
+      'grade-toolkit':[r'\bfunction\s+'+x+r'\s*\(' for x in ['toPercent','letterFromPercent','report']]+[r'\bNumber\s*\(|\+\s*\(?\s*prompt\s*\('], 'course-shelf':[r'\bfunction\s+labelCourse\s*\(',r'\bfor\s*\([^;]*;[^;]*;',r'\.filter\s*\(']}
+    for pat in patterns[TASK]: require(re.search(pat,code) is not None,'Missing required construct: '+pat)
+    if TASK=='nile-ticket':
+        x=execute(js); require(x['logs']==['150901',390,'Nile Screen | tickets total: 390 EGP'], 'Incorrect ticket totals')
+        changed=re.sub(r'(adultPrice\s*=\s*)["\']150["\']',r'\g<1>"100"',js); require(execute(changed)['logs'][1]==290,'Total must use the price')
+    elif TASK=='handle-cleaner':
+        x=execute(js)['logs']; require(len(x)==6 and x[:4]==[16,True,True,'@omar_hassan.dev'] and x[4] in ['@Omar_Hassan','@omar_hassan'] and x[5] in ['dev','Dev'],'Incorrect cleaned handle')
+        changed=js.replace(' @Omar_Hassan.Dev ',' @Ali.Test '); require(execute(changed)['logs'][0]==9,'Handle output must use raw input')
+    elif TASK=='lab-door':
+        for badge,late,role,want in [('true','false','student',['Enter','Student PC']),('false','false','staff',['Wait outside','Staff desk']),('true','true','staff',['Wait outside','Staff desk'])]:
+            s=js
+            for n,v in [('hasBadge',badge),('late',late),('role',json.dumps(role))]: s=re.sub(r'(\b'+n+r'\s*=\s*)(?:true|false|["\'][^"\']*["\'])',lambda m:m.group(1)+v,s,count=1)
+            require(execute(s)['logs']==want,'Incorrect door decision for changed values')
+    elif TASK=='office-queue': require(execute(js)['logs']==[True,'Nour','TA-Hany','Mona -> Karim',['Mona'],['Yara','Karim']],'Incorrect queue operations')
+    elif TASK=='quiz-review':
+        require(execute(js)['logs']==['Keep: 14','Keep: 19','Invalid score — stop'],'Incorrect quiz output')
+        s=re.sub(r'(\bscores\s*=\s*)\[[^]]*\]',r'\g<1>[11,12,20,-1,19]',js,count=1); require(execute(s)['logs']==['Keep: 12','Keep: 20','Invalid score — stop'],'Loop must process changed scores')
+    elif TASK=='pricing-helpers':
+        x=execute(js,extra='[addTax(100),withCoupon(100,15)]'); require(x['logs']==[228,180,205.2] and x['result']==[114,85],'Incorrect pricing functions')
+    elif TASK=='cafe-order':
+        for drink,price in [(' latte ',55),('TEA',25),(' Juice ',35),('water',0)]:
+            x=execute(js,['Sara',drink,'3']); require(x['prompts']==['Enter your name:','Enter drink (latte / tea / juice):','Enter quantity:'] and len(x['alerts'])==1,'Incorrect prompts or alert count'); a=x['alerts'][0]; require((a=='Unknown drink') if not price else all(z.lower() in a.lower() for z in ['Sara',drink.strip(),str(price),str(3*price),'3']), 'Incorrect cafe order')
+    elif TASK=='access-gate':
+        for c,s,w in [(' iti-lab ',' Yes ','Staff access granted'),('ITI-LAB','no','Student access granted'),('ITI-LAB','maybe','Access denied'),('iti-room','yes','Code format ok, but not authorized'),('guest','yes','Access denied')]:
+            x=execute(js,[c,s]); require(x['alerts']==[w] and x['prompts']==['Enter access code:','Are you staff? (yes/no):'],'Incorrect access decision')
+    elif TASK=='dom-magic':
+        for name,grades,total,avg,result in [('Alice',[60,70,80],210,'70.00','Pass'),('Bob',[50,50,50],150,'50.00','Pass'),('Charlie',[40,45,35],120,'40.00','Fail')]:
+            x=execute(js,[name]+list(map(str,grades))); require(len(x['prompts'])==4 and len(x['alerts'])==1 and all(str(v) in x['alerts'][0] for v in [name,*grades,total,avg,result]),'Incorrect grade calculation')
+    elif TASK=='workshop-waitlist': require(execute(js)['logs']==[5,'Omar','Ziad','Ziad',True,'VIP-Lina | Omar | Sara | Ali | Mona',['VIP-Lina','Omar','Sara'],'Seat 1: VIP-Lina','Seat 2: Omar','Seat 3: Sara','Mona found — stop scan'],'Incorrect waitlist output')
+    elif TASK=='grade-toolkit':
+        x=execute(js,['Nour','17','20'], '[toPercent(2,3), ...[90,89,80,79,60,59].map(letterFromPercent), report("Karim",9,20)]'); require(x['result']==[67,'A','B','B','C','C','F','Karim: 45% (F) - Fail'] and (x['alerts']+x['logs'])==['Nour: 85% (B) - Pass'],'Incorrect grade functions or report')
+        require(re.search(r'function\s+report\s*\([^)]*\)\s*\{[\s\S]*?\btoPercent\s*\(',code) and re.search(r'function\s+report\s*\([^)]*\)\s*\{[\s\S]*?\bletterFromPercent\s*\(',code),'report must call both helpers')
+    elif TASK=='course-shelf':
+        x=execute(js,extra='labelCourse({title:"Testing",hours:7,open:false})'); logs=x['logs']; require(x['result']=='Testing (7h)' and len(logs)==6 and logs[:4]==['HTML Basics (4h)','CSS Flex Nav (3h)','JS Power Tools (5h)','Git for Teams (2h)'] and [c.get('title') for c in logs[4]]==['HTML Basics','JS Power Tools','Git for Teams'] and logs[5]==3,'Incorrect course labels or filter')
